@@ -1,7 +1,38 @@
+
 @import "tailwindcss";
 
 @layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
   body {
-    @apply bg-slate-950 text-slate-100 antialiased selection:bg-indigo-500 selection:text-white;
+    min-width: 320px;
+    min-height: 100vh;
+    margin: 0;
+    @apply bg-slate-950 text-slate-100 antialiased;
+    @apply selection:bg-indigo-500 selection:text-white;
+  }
+
+  button,
+  input,
+  textarea {
+    font: inherit;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  textarea {
+    tab-size: 2;
   }
 }
