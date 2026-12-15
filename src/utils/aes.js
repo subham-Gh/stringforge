@@ -1,8 +1,20 @@
 
 const ITERATIONS = 600000;
+const SALT_LENGTH = 16;
+const IV_LENGTH = 12;
 
-const toBase64 = (buffer) => {
-  const bytes = new Uint8Array(buffer);
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+function getCrypto() {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error("Secure encryption requires HTTPS or localhost.");
+  }
+
+  return globalThis.crypto;
+}
+
+function toBase64(bytes) {
   let binary = "";
 
   for (const byte of bytes) {
@@ -10,18 +22,23 @@ const toBase64 = (buffer) => {
   }
 
   return btoa(binary);
-};
+}
 
-const fromBase64 = (value) => {
-  const binary = atob(value);
+function fromBase64(value) {
+  try {
+    const binary = atob(value);
 
-  return Uint8Array.from(binary, (char) =>
-    char.charCodeAt(0)
-  );
-};
+    return Uint8Array.from(
+      binary,
+      (character) => character.charCodeAt(0)
+    );
+  } catch {
+    throw new Error("Invalid encrypted payload.");
+  }
+}
 
-const deriveKey = async (passphrase, salt) => {
-  const encoder = new TextEncoder();
+async function deriveKey(passphrase, salt) {
+  const crypto = getCrypto();
 
   const keyMaterial = await crypto.subtle.importKey(
     "raw",
@@ -46,37 +63,25 @@ const deriveKey = async (passphrase, salt) => {
     false,
     ["encrypt", "decrypt"]
   );
-};
+}
 
-export const encryptPayload = async (jsonPayload, passphrase) => {
-  if (!passphrase || passphrase.length < 12) {
-    throw new Error(
-      "Passphrase must contain at least 12 characters."
-    );
+export async function encryptPayload(payload, passphrase) {
+  if (typeof payload !== "string" || !payload.length) {
+    throw new Error("Please enter a payload.");
   }
 
-  // Validate JSON, but do not convert or reformat it.
-  try {
-    JSON.parse(jsonPayload);
-  } catch {
-    throw new Error("Please enter valid JSON.");
+  if (!passphrase || !passphrase.trim()) {
+    throw new Error("Please enter an encryption key.");
   }
 
-  if (!globalThis.crypto?.subtle) {
-    throw new Error(
-      "Web Crypto API is unavailable. Use localhost or HTTPS."
-    );
-  }
+  const crypto = getCrypto();
 
-  const encoder = new TextEncoder();
-
-  // Generate a fresh salt and IV for every encryption.
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
+  // Generate random salt and IV.
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_LENGTH));
+  const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
 
   const key = await deriveKey(passphrase, salt);
 
-  // Encrypt the exact original input text.
   const encrypted = await crypto.subtle.encrypt(
     {
       name: "AES-GCM",
@@ -84,88 +89,49 @@ export const encryptPayload = async (jsonPayload, passphrase) => {
       tagLength: 128,
     },
     key,
-    encoder.encode(jsonPayload)
+    encoder.encode(payload)
   );
 
-  const encryptedPayload = {
-    version: 1,
-    algorithm: "AES-256-GCM",
-    kdf: "PBKDF2",
-    hash: "SHA-256",
-    iterations: ITERATIONS,
-    tagLength: 128,
-    salt: toBase64(salt),
-    iv: toBase64(iv),
-    ciphertext: toBase64(encrypted),
-  };
+  // Pack salt + IV + encrypted data into one Base64 string.
+  const encryptedBytes = new Uint8Array(encrypted);
 
-  return JSON.stringify(encryptedPayload, null, 2);
-};
+  const combined = new Uint8Array(
+    salt.length + iv.length + encryptedBytes.length
+  );
 
-export const decryptPayload = async (
-  encryptedPayload,
-  passphrase
-) => {
-  if (!passphrase || passphrase.length < 12) {
-    throw new Error(
-      "Please enter the correct passphrase (minimum 12 characters)."
-    );
+  combined.set(salt, 0);
+  combined.set(iv, SALT_LENGTH);
+  combined.set(encryptedBytes, SALT_LENGTH + IV_LENGTH);
+
+  // Output ONLY the encrypted string.
+  return toBase64(combined);
+}
+
+export async function decryptPayload(encryptedPayload, passphrase) {
+  if (!encryptedPayload || !passphrase || !passphrase.trim()) {
+    throw new Error("Please enter the encrypted payload and key.");
   }
 
-  if (!globalThis.crypto?.subtle) {
-    throw new Error(
-      "Web Crypto API is unavailable. Use localhost or HTTPS."
-    );
+  const crypto = getCrypto();
+  const combined = fromBase64(encryptedPayload.trim());
+
+  if (combined.length < SALT_LENGTH + IV_LENGTH + 16) {
+    throw new Error("Invalid encrypted payload.");
   }
 
-  let envelope;
+  // Extract the hidden salt, IV and ciphertext.
+  const salt = combined.slice(0, SALT_LENGTH);
+
+  const iv = combined.slice(
+    SALT_LENGTH,
+    SALT_LENGTH + IV_LENGTH
+  );
+
+  const ciphertext = combined.slice(SALT_LENGTH + IV_LENGTH);
 
   try {
-    envelope = JSON.parse(encryptedPayload);
-  } catch {
-    throw new Error("Invalid encrypted payload JSON.");
-  }
+    const key = await deriveKey(passphrase, salt);
 
-  // Validate the encryption envelope.
-  if (
-    !envelope ||
-    typeof envelope !== "object" ||
-    envelope.version !== 1 ||
-    envelope.algorithm !== "AES-256-GCM" ||
-    envelope.kdf !== "PBKDF2" ||
-    envelope.hash !== "SHA-256" ||
-    envelope.iterations !== ITERATIONS ||
-    envelope.tagLength !== 128 ||
-    !["salt", "iv", "ciphertext"].every(
-      (field) => typeof envelope[field] === "string"
-    )
-  ) {
-    throw new Error("Unsupported or invalid encrypted payload.");
-  }
-
-  let salt;
-  let iv;
-  let ciphertext;
-
-  try {
-    salt = fromBase64(envelope.salt);
-    iv = fromBase64(envelope.iv);
-    ciphertext = fromBase64(envelope.ciphertext);
-  } catch {
-    throw new Error("Invalid encrypted payload encoding.");
-  }
-
-  if (
-    salt.length !== 16 ||
-    iv.length !== 12 ||
-    ciphertext.length < 16
-  ) {
-    throw new Error("Invalid encrypted payload data.");
-  }
-
-  const key = await deriveKey(passphrase, salt);
-
-  try {
     const decrypted = await crypto.subtle.decrypt(
       {
         name: "AES-GCM",
@@ -176,17 +142,11 @@ export const decryptPayload = async (
       ciphertext
     );
 
-    const decoder = new TextDecoder();
-    const originalText = decoder.decode(decrypted);
-
-    // Confirm the decrypted content is valid JSON.
-    JSON.parse(originalText);
-
-    // Return exactly what the user originally entered.
-    return originalText;
+    // Output ONLY the original payload.
+    return decoder.decode(decrypted);
   } catch {
     throw new Error(
-      "Decryption failed. Check your passphrase and encrypted payload."
+      "Decryption failed. Invalid key or encrypted payload."
     );
   }
-};
+}
